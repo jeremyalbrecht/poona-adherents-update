@@ -34,15 +34,15 @@ resource "google_billing_budget" "poona_update" {
     threshold_percent = 0.9
   }
 
+  # 100% actual — budget exceeded
+  threshold_rules {
+    threshold_percent = 1.0
+  }
+
   # 100% forecasted — catch runaway spend before it lands
   threshold_rules {
     threshold_percent = 1.0
     spend_basis       = "FORECASTED_SPEND"
-  }
-
-  # 100% actual — budget exceeded
-  threshold_rules {
-    threshold_percent = 1.0
   }
 
   all_updates_rule {
