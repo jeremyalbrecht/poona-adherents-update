@@ -150,7 +150,7 @@ class PoonaUpdate:
             data[str(name)] = inp.get("value", "")
         data["login_text_login"] = self.username
         data["login_text_password"] = self.password
-        data["login_hidden_js"] = json.dumps({"platform":"MacIntel","screen":"1800x1169","timezone":"Europe/Luxembourg","language":"en-GB","color_depth":30,"touch":False})
+        data["login_hidden_js"] = json.dumps({"platform":"MacIntel","screen":"1800x1169","timezone":"Europe/Paris","language":"en-GB","color_depth":30,"touch":False})
         data.update(self._build_captcha_payload(resp.text))
         login_resp = await client.post(BASE_URL, data=data)
 
