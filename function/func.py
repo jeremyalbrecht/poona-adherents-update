@@ -422,11 +422,12 @@ class PoonaUpdate:
         licence_i = next((i for i, h in enumerate(header) if h.strip() == "Licence"), None)
         naissance_i = next((i for i, h in enumerate(header) if "naissance" in h.lower()), None)
         email_i = next((i for i, h in enumerate(header) if h.strip() == "Email"), None)
+        tarif_i = next((i for i, h in enumerate(header) if h.strip() == "Tarif"), None)
 
         def _get(row, idx):
             return row[idx].strip() if idx is not None and idx < len(row) else ""
 
-        result = [["Nom", "Licence", "Date de naissance", "Email"]]
+        result = [["Nom", "Licence", "Date de naissance", "Email", "Tarif"]]
         for row in rows[1:]:
             nom = _get(row, nom_i)
             prenom = _get(row, prenom_i)
@@ -435,6 +436,7 @@ class PoonaUpdate:
                 _get(row, licence_i),
                 _get(row, naissance_i),
                 _get(row, email_i),
+                _get(row, tarif_i),
             ])
         return result
 
@@ -463,7 +465,7 @@ class PoonaUpdate:
                             "startRowIndex": 0,
                             "endRowIndex": num_rows,
                             "startColumnIndex": 0,
-                            "endColumnIndex": 4,
+                            "endColumnIndex": 5,
                         },
                     }
                 }

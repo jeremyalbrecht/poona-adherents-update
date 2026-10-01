@@ -218,10 +218,10 @@ def test_solve_captcha_vision_picks_second_option():
 
 def test_transform_rows_concatenates_nom_prenom_and_selects_columns():
     updater = PoonaUpdate()
-    csv_content = "Nom;Prénom;Licence;Date naissance;Email\nDupont;Alice;123456;01/01/1990;alice@example.com\n".encode("utf-8")
+    csv_content = "Nom;Prénom;Licence;Date naissance;Email;Tarif\nDupont;Alice;123456;01/01/1990;alice@example.com;Adulte\n".encode("utf-8")
     rows = updater._transform_rows(csv_content)
-    assert rows[0] == ["Nom", "Licence", "Date de naissance", "Email"]
-    assert rows[1] == ["Dupont Alice", "123456", "01/01/1990", "alice@example.com"]
+    assert rows[0] == ["Nom", "Licence", "Date de naissance", "Email", "Tarif"]
+    assert rows[1] == ["Dupont Alice", "123456", "01/01/1990", "alice@example.com", "Adulte"]
 
 
 def test_transform_rows_empty_csv():
