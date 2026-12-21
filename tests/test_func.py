@@ -97,14 +97,17 @@ async def test_login_raises_when_page_still_looks_like_login_form():
     </form>
     </body></html>
     """
-    failed_response = "<html><body><span>Image anti-robot</span><input name='login_text_login' /></body></html>"
+    failed_response = (
+        "<html><body><span>Image anti-robot</span>"
+        "<form><input type='text' name='login_text_login' /></form></body></html>"
+    )
     client = FakeClient(
         get_responses=[FakeResponse(login_page)],
-        post_responses=[FakeResponse(failed_response)],
+        post_responses=[FakeResponse(failed_response)] * 4,
     )
 
     with pytest.raises(ValueError, match="authentication failed"):
-        await updater._login(client)
+        await updater._login(client, max_attempts=2)
 
 
 @pytest.mark.asyncio
@@ -220,8 +223,8 @@ def test_transform_rows_concatenates_nom_prenom_and_selects_columns():
     updater = PoonaUpdate()
     csv_content = "Nom;Prénom;Licence;Date naissance;Email;Tarif\nDupont;Alice;123456;01/01/1990;alice@example.com;Adulte\n".encode("utf-8")
     rows = updater._transform_rows(csv_content)
-    assert rows[0] == ["Nom", "Licence", "Date de naissance", "Email", "Tarif"]
-    assert rows[1] == ["Dupont Alice", "123456", "01/01/1990", "alice@example.com", "Adulte"]
+    assert rows[0] == ["Nom", "Licence", "Date de naissance", "Email", "Tarif", "Sexe"]
+    assert rows[1] == ["Dupont Alice", "123456", "01/01/1990", "alice@example.com", "Adulte", ""]
 
 
 def test_transform_rows_empty_csv():

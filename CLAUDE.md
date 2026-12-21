@@ -22,18 +22,18 @@ Dependencies are declared in `pyproject.toml`. Install with `pip install -e .` o
 
 ## Architecture
 
-This is a **Knative Python HTTP function** that scrapes the Poona (FFBAD) member management platform and syncs the export to a Google Sheet.
+This is a **Knative Python HTTP function** that scrapes the Poona (FFBAD) member management platform and writes the licensee export into the cashier app's Supabase Postgres (`function/db.py`; rules in README « How it works » step 4). The schema belongs to `augny-cashier`.
 
 ### KNative lifecycle
 
 The `function/func.py` module exposes `new()` which returns a `PoonaUpdate` instance. The KNative runtime calls:
-- `start(cfg)` — receives env vars as a dict; initializes `httpx`, Google Sheets API, and OpenAI clients.
+- `start(cfg)` — receives env vars as a dict; reads config (`DATABASE_URL` among it), OpenAI and Secret Manager clients.
 - `handle()` — triggered on every HTTP request; runs the full scrape-and-sync pipeline unconditionally.
 - `stop()` / `alive()` / `ready()` — standard lifecycle/health hooks.
 
 ### Pipeline flow
 
-`handle()` → `_fetch_csv()` → `_update_sheet()`
+`handle()` → `_fetch_csv()` → `_transform_rows()` → `db.sync_members()` (one transaction; `?dry_run=1` rolls back)
 
 `_fetch_csv()` drives a multi-step authenticated session against `poona.ffbad.org`:
 1. **Login** (`_login`): parses the login form, auto-solves the captcha, submits credentials. If persisted session cookies are valid (via `POONA_SESSION_COOKIES`), the login step is skipped.
@@ -58,11 +58,17 @@ Configured via `func.yaml` `run.envs`, read in `start(cfg)`:
 | `POONA_USERNAME` / `POONA_PASSWORD` | Login credentials |
 | `POONA_SESSION_COOKIES` | JSON dict of persisted cookies to skip login |
 | `POONA_EXPORT_TEMPLATE_ID` | Export template (default `26292`) |
-| `GOOGLE_SHEETS_ID` | Target spreadsheet ID |
-| `POONA_SHEET_NAME` | Sheet tab name (mapped to `GOOGLE_SHEET_NAME` in func.yaml) |
+| `DATABASE_URL` | The cashier's Supabase Postgres, session pooler (port 5432) |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | Full service account JSON payload |
 | `OPENAI_API_KEY` | For GPT-4o vision captcha solving |
 
 ### Tests
 
 Tests in `tests/test_func.py` use `pytest-asyncio` in strict mode. They test internal methods directly on `PoonaUpdate` instances using `FakeClient` (a simple async stub for `httpx.AsyncClient`) and `monkeypatch` for OCR/vision calls. No live network calls are made.
+
+### Database rules that matter
+
+- **Members are keyed by licence and never deleted**; a member Poona drops is reported (`missing_from_export`).
+- **The e-mail is never overwritten**, only filled when empty: it is the login, and an admin's access to `/dettes`. Differences go to `email_differs`.
+- **The roster is this season's `memberships`**; the app reads the latest season with any, so the first run after 1 September moves everyone to the new season's roster — what the full sheet replace did too.
+- Tests run against the cashier's real migrations (`cashier_dsn` fixture); a schema change there that breaks the SQL here fails this suite.

@@ -1,21 +1,35 @@
+"""Poona (FFBad) licensee export → the cashier app's database.
+
+Logs into Poona, downloads the licensee CSV and upserts it into the cashier's
+Supabase Postgres (``function/db.py``): members by licence, this season's
+roster and tarifs. ``?dry_run=1`` reports what would change and commits nothing.
+"""
+
+import asyncio
 import base64
 import csv
 import io
 import json
 import logging
 import re
-from urllib.parse import unquote, urljoin
+from datetime import datetime
+from urllib.parse import parse_qs, urljoin
+from zoneinfo import ZoneInfo
 
 import httpx
+import psycopg
 from bs4 import BeautifulSoup
 from google.cloud import secretmanager
 from google.cloud.secretmanager_v1.types import SecretVersion
 from google.oauth2 import service_account
-from googleapiclient.discovery import build
 from openai import OpenAI
 from rapidocr_onnxruntime import RapidOCR
 
+from . import db
+
 BASE_URL = "https://poona.ffbad.org"
+PARIS = ZoneInfo("Europe/Paris")
+DEFAULT_CORS_ORIGINS = "https://cashier.augny-badminton.fr"
 
 
 def new():
@@ -25,22 +39,32 @@ def new():
 class PoonaUpdate:
     _initialized = False
 
+    def __init__(self, db_factory=None, now=None):
+        self._db_factory = db_factory
+        self._now = now or (lambda: datetime.now(PARIS))
+
+    def _db(self):
+        if self._db_factory:
+            return self._db_factory()
+        # prepare_threshold=None: Supabase's pooler does not keep prepared
+        # statements across clients.
+        return psycopg.connect(self.database_url, prepare_threshold=None, connect_timeout=15)
+
     def start(self, cfg):
         self.username = cfg["POONA_USERNAME"]
         self.password = cfg["POONA_PASSWORD"]
         self.export_template_id = cfg.get("POONA_EXPORT_TEMPLATE_ID", "26292")
-        self.sheet_id = cfg["GOOGLE_SHEETS_ID"]
-        self.sheet_name = cfg["GOOGLE_SHEET_NAME"]
+        self.database_url = cfg["DATABASE_URL"]
+        # Pages allowed to read the report (the cashier's « Synchronisations »).
+        self.cors_origins = {
+            o.strip() for o in (cfg.get("CORS_ALLOWED_ORIGINS") or DEFAULT_CORS_ORIGINS).split(",") if o.strip()
+        }
         self._openai = OpenAI(api_key=cfg["OPENAI_API_KEY"])
         self._ocr = RapidOCR()
         self._secret_name = cfg.get("POONA_SECRET_NAME")
 
+        # The service account now only reaches Secret Manager (session cookies).
         sa_info = json.loads(cfg["GOOGLE_SERVICE_ACCOUNT_JSON"])
-        sheets_credentials = service_account.Credentials.from_service_account_info(
-            sa_info,
-            scopes=["https://www.googleapis.com/auth/spreadsheets"],
-        )
-        self.sheet = build("sheets", "v4", credentials=sheets_credentials)
 
         if self._secret_name:
             sm_credentials = service_account.Credentials.from_service_account_info(
@@ -54,14 +78,34 @@ class PoonaUpdate:
 
         self._initialized = True
         logging.info("Poona Update function started")
-        logging.debug("Configuration: username=%s, sheet_id=%s, sheet_name=%s, export_template_id=%s, session_cookies=%s", self.username, self.sheet_id, self.sheet_name, self.export_template_id, self.session_cookies)
+        logging.debug("Configuration: username=%s, export_template_id=%s", self.username, self.export_template_id)
+
+    def _cors_headers(self, scope):
+        """CORS headers for an allowed Origin, none otherwise. A GET still runs
+        whatever its origin; this only lets the cashier read the report."""
+        origin = next((v.decode() for k, v in scope.get("headers") or [] if k.lower() == b"origin"), None)
+        if origin not in getattr(self, "cors_origins", ()):
+            return []
+        return [[b"access-control-allow-origin", origin.encode()], [b"vary", b"Origin"]]
 
     async def handle(self, scope, receive, send):
+        cors = self._cors_headers(scope)
+        if scope.get("method") == "OPTIONS":
+            # A preflight must never start a sync (a login, a captcha, an OpenAI call).
+            await send({"type": "http.response.start", "status": 204, "headers": cors + [
+                [b"access-control-allow-methods", b"GET, POST"],
+                [b"access-control-max-age", b"600"]] if cors else []})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        query = parse_qs((scope.get("query_string") or b"").decode())
+        dry_run = (query.get("dry_run") or ["0"])[-1] not in ("", "0", "false")
         try:
             csv_content = await self._fetch_csv()
-            diff = self._update_sheet(csv_content)
+            rows = self._transform_rows(csv_content)
+            report = await asyncio.to_thread(self._sync, rows, dry_run)
+            logging.info("Synced members: %s", {k: (len(v) if isinstance(v, list) else v) for k, v in report.items()})
             status = 200
-            body = json.dumps(diff, ensure_ascii=False).encode()
+            body = json.dumps(report, ensure_ascii=False).encode()
             content_type = b"application/json"
         except Exception as e:
             logging.exception("Failed to update members list")
@@ -69,8 +113,13 @@ class PoonaUpdate:
             body = str(e).encode()
             content_type = b"text/plain"
 
-        await send({"type": "http.response.start", "status": status, "headers": [[b"content-type", content_type]]})
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [[b"content-type", content_type]] + cors})
         await send({"type": "http.response.body", "body": body})
+
+    def _sync(self, rows, dry_run):
+        with self._db() as conn:
+            return db.sync_members(conn, rows, self._now().date(), dry_run=dry_run)
 
     async def _fetch_csv(self):
         cookies = httpx.Cookies()
@@ -134,30 +183,37 @@ class PoonaUpdate:
         except Exception as e:
             logging.warning("Failed to write cookies to Secret Manager: %s", e)
 
-    async def _login(self, client):
+    async def _login(self, client, max_attempts=4):
         logging.info(f"Logging in as {self.username} on BASE_URL {BASE_URL}")
-        resp = await client.get(f"{BASE_URL}/")
-        soup = BeautifulSoup(resp.text, "html.parser")
-        form = soup.find("form")
-        if not form:
-            raise ValueError("Login form not found on Poona homepage")
+        page_html = (await client.get(f"{BASE_URL}/")).text
+        for attempt in range(1, max_attempts + 1):
+            soup = BeautifulSoup(page_html, "html.parser")
+            form = soup.find("form")
+            if not form:
+                raise ValueError("Login form not found on Poona homepage")
 
-        data = {}
-        for inp in form.find_all("input"):
-            name = inp.get("name")
-            if not name:
-                continue
-            data[str(name)] = inp.get("value", "")
-        data["login_text_login"] = self.username
-        data["login_text_password"] = self.password
-        data["login_hidden_js"] = json.dumps({"platform":"MacIntel","screen":"1800x1169","timezone":"Europe/Paris","language":"en-GB","color_depth":30,"touch":False})
-        data.update(self._build_captcha_payload(resp.text))
-        login_resp = await client.post(BASE_URL, data=data)
+            data = {}
+            for inp in form.find_all("input"):
+                name = inp.get("name")
+                if not name:
+                    continue
+                data[str(name)] = inp.get("value", "")
+            data["login_text_login"] = self.username
+            data["login_text_password"] = self.password
+            data["login_hidden_js"] = json.dumps({"platform":"MacIntel","screen":"1800x1169","timezone":"Europe/Paris","language":"en-GB","color_depth":30,"touch":False})
+            data.update(self._build_captcha_payload(page_html))
+            login_resp = await client.post(BASE_URL, data=data)
 
-        if self._looks_like_sms_page(login_resp.text):
-            raise ValueError("SMS login not supported")
+            if self._looks_like_sms_page(login_resp.text):
+                raise ValueError("SMS login not supported")
 
-        self._ensure_authenticated(login_resp, "submitting login form")
+            if not self._looks_like_login_page(login_resp.text):
+                return
+
+            logging.warning("Login attempt %d/%d failed (captcha likely wrong), retrying", attempt, max_attempts)
+            page_html = login_resp.text
+
+        raise ValueError(f"Poona authentication failed while submitting login form after {max_attempts} attempts")
 
     async def _get_csrf(self, client, url):
         resp = await client.get(url)
@@ -423,11 +479,12 @@ class PoonaUpdate:
         naissance_i = next((i for i, h in enumerate(header) if "naissance" in h.lower()), None)
         email_i = next((i for i, h in enumerate(header) if h.strip() == "Email"), None)
         tarif_i = next((i for i, h in enumerate(header) if h.strip() == "Tarif"), None)
+        sexe_i = next((i for i, h in enumerate(header) if h.strip().lower() in ("sexe", "genre", "civilité", "civilite")), None)
 
         def _get(row, idx):
             return row[idx].strip() if idx is not None and idx < len(row) else ""
 
-        result = [["Nom", "Licence", "Date de naissance", "Email", "Tarif"]]
+        result = [["Nom", "Licence", "Date de naissance", "Email", "Tarif", "Sexe"]]
         for row in rows[1:]:
             nom = _get(row, nom_i)
             prenom = _get(row, prenom_i)
@@ -437,121 +494,9 @@ class PoonaUpdate:
                 _get(row, naissance_i),
                 _get(row, email_i),
                 _get(row, tarif_i),
+                _get(row, sexe_i),
             ])
         return result
-
-    def _delete_tables(self, sheet_meta):
-        requests = [
-            {"deleteTable": {"tableId": t["tableId"]}}
-            for t in sheet_meta.get("tables", [])
-        ]
-        if requests:
-            self.sheet.spreadsheets().batchUpdate(
-                spreadsheetId=self.sheet_id,
-                body={"requests": requests},
-            ).execute()
-
-    def _add_table(self, sheet_id_num, num_rows):
-        if num_rows <= 0:
-            return
-        self.sheet.spreadsheets().batchUpdate(
-            spreadsheetId=self.sheet_id,
-            body={"requests": [{
-                "addTable": {
-                    "table": {
-                        "name": "Joueurs",
-                        "range": {
-                            "sheetId": sheet_id_num,
-                            "startRowIndex": 0,
-                            "endRowIndex": num_rows,
-                            "startColumnIndex": 0,
-                            "endColumnIndex": 5,
-                        },
-                    }
-                }
-            }]},
-        ).execute()
-
-    def _update_sheet(self, csv_content):
-        rows = self._transform_rows(csv_content)
-
-        spreadsheet = self.sheet.spreadsheets().get(spreadsheetId=self.sheet_id).execute()
-        sheet_meta = next(
-            s for s in spreadsheet["sheets"]
-            if s["properties"]["title"] == self.sheet_name
-        )
-        sheet_id_num = sheet_meta["properties"]["sheetId"]
-
-        api = self.sheet.spreadsheets().values()
-        existing = api.get(spreadsheetId=self.sheet_id, range=self.sheet_name).execute()
-        old_rows = existing.get("values", [])
-
-        # Delete tables before clearing/writing — deleteTable wipes cell data,
-        # so it must happen before we populate the sheet with new rows.
-        self._delete_tables(sheet_meta)
-
-        api.clear(spreadsheetId=self.sheet_id, range=self.sheet_name).execute()
-        if rows:
-            api.update(
-                spreadsheetId=self.sheet_id,
-                range=f"{self.sheet_name}!A1",
-                valueInputOption="RAW",
-                body={"values": rows},
-            ).execute()
-
-        self._add_table(sheet_id_num, len(rows))
-
-        diff = self._compute_diff(old_rows, rows)
-        logging.info(
-            "Updated sheet %r with %d rows: %d added, %d removed",
-            self.sheet_name, diff["total"], len(diff["added"]), len(diff["removed"]),
-        )
-        return diff
-
-    def _compute_diff(self, old_rows, new_rows):
-        if not new_rows:
-            return {"total": 0, "added": [], "removed": []}
-
-        header = new_rows[0]
-        licence_col = next((i for i, h in enumerate(header) if "licence" in h.lower()), None)
-
-        if licence_col is None or not old_rows:
-            return {"total": max(0, len(new_rows) - 1), "added": [], "removed": []}
-
-        old_header = old_rows[0]
-        old_licence_col = next(
-            (i for i, h in enumerate(old_header) if "licence" in h.lower()), licence_col
-        )
-
-        def _full_name(row, hdr):
-            prenom_col = next((i for i, h in enumerate(hdr) if "prénom" in h.lower()), None)
-            nom_col = next((i for i, h in enumerate(hdr) if "nom" in h.lower() and "prénom" not in h.lower()), None)
-            parts = []
-            if prenom_col is not None and prenom_col < len(row):
-                parts.append(row[prenom_col])
-            if nom_col is not None and nom_col < len(row):
-                parts.append(row[nom_col])
-            return " ".join(parts)
-
-        old_licences = {
-            row[old_licence_col] for row in old_rows[1:] if len(row) > old_licence_col
-        }
-        new_licences = {
-            row[licence_col] for row in new_rows[1:] if len(row) > licence_col
-        }
-
-        added = [
-            _full_name(row, header)
-            for row in new_rows[1:]
-            if len(row) > licence_col and row[licence_col] not in old_licences
-        ]
-        removed = [
-            _full_name(row, old_header)
-            for row in old_rows[1:]
-            if len(row) > old_licence_col and row[old_licence_col] not in new_licences
-        ]
-
-        return {"total": len(new_licences), "added": added, "removed": removed}
 
     def stop(self):
         logging.info("Function stopping")
